@@ -1,7 +1,7 @@
 # go-finance-ci
 
-![CI](https://github.com/<your-username>/go-finance-ci/actions/workflows/ci.yml/badge.svg)
-![API tests](https://github.com/<your-username>/go-finance-ci/actions/workflows/api.yml/badge.svg)
+![CI](https://github.com/Wappromain/go-finance-ci/actions/workflows/ci.yml/badge.svg)
+![API tests](https://github.com/Wappromain/go-finance-ci/actions/workflows/api.yml/badge.svg)
 
 A Go library, command line tool and REST API for personal finance calculations (loan payments, amortization schedules, savings projections). It is built with test driven development, packaged with Docker, and checked by GitHub Actions on every change, with results posted to Slack. It is the foundation repository for this semester's assignments.
 
