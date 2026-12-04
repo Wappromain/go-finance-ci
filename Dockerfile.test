@@ -1,0 +1,16 @@
+# Runs the full test suite, then exits.
+# Exit status 0 = all tests passed, non zero = a failure.
+#   docker build -f Dockerfile.test -t loan-api-test .
+#   docker run --rm loan-api-test
+
+FROM golang:1.24
+WORKDIR /src
+
+COPY go.mod go.sum* ./
+RUN go mod download
+
+COPY . .
+
+# go test exits non zero when any test fails, and docker run passes
+# that exit status straight back to the caller.
+CMD ["go", "test", "-v", "-race", "-count=1", "./..."]

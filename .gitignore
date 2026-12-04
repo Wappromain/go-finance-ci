@@ -1,6 +1,8 @@
 bin/
 coverage.out
 *.test
+# ...but keep the test Dockerfile, which the line above would also match
+!Dockerfile.test
 .DS_Store
 .idea/
 .vscode/
