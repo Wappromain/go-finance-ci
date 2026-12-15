@@ -1,65 +1,65 @@
 package api
 
 import (
-	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 )
 
-// createTestLoan POSTs a loan and fails the test if that doesn't work.
-func createTestLoan(t *testing.T, srv *Server) Loan {
-	t.Helper()
-	body := strings.NewReader(`{"principal": 25000, "rate": 0.045, "months": 60}`)
-	req := httptest.NewRequest(http.MethodPost, "/loans", body)
-	rec := httptest.NewRecorder()
-	srv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("setup: POST /loans status = %d, want 201", rec.Code)
+func TestGetByIDReturnsLoan(t *testing.T) {
+	srv := newTestServer()
+	created := mustCreate(t, srv, carLoan)
+
+	for _, path := range []string{"/loans/car", "/loans?id=car"} {
+		rec := do(srv, http.MethodGet, path, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", path, rec.Code)
+		}
+		if got := decode[Loan](t, rec); got != created {
+			t.Errorf("GET %s = %+v, want %+v", path, got, created)
+		}
 	}
-	var l Loan
-	json.NewDecoder(rec.Body).Decode(&l)
-	return l
 }
 
-func TestGetLoanReturns200(t *testing.T) {
-	srv := NewServer()
-	created := createTestLoan(t, srv)
+func TestGetWithNoParametersListsAll(t *testing.T) {
+	srv := newTestServer()
+	if got := decode[[]Loan](t, do(srv, http.MethodGet, "/loans", "")); len(got) != 0 {
+		t.Fatalf("empty store listed %+v, want []", got)
+	}
+	mustCreate(t, srv, `{"id": "b", "principal": 1200, "rate": 0, "months": 12}`)
+	mustCreate(t, srv, `{"id": "a", "principal": 1200, "rate": 0, "months": 12}`)
 
-	req := httptest.NewRequest(http.MethodGet, "/loans/1", nil)
-	rec := httptest.NewRecorder()
-	srv.ServeHTTP(rec, req)
-
+	rec := do(srv, http.MethodGet, "/loans", "")
 	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /loans/1 status = %d, want %d", rec.Code, http.StatusOK)
+		t.Fatalf("status = %d, want 200", rec.Code)
 	}
-	var got Loan
-	if err := json.NewDecoder(rec.Body).Decode(&got); err != nil {
-		t.Fatalf("response is not valid JSON: %v", err)
-	}
-	if got != created {
-		t.Errorf("got %+v, want %+v", got, created)
+	list := decode[[]Loan](t, rec)
+	if len(list) != 2 || list[0].ID != "a" || list[1].ID != "b" {
+		t.Errorf("got %+v, want loans a and b in order", list)
 	}
 }
 
-func TestGetLoanErrors(t *testing.T) {
+func TestGetErrors(t *testing.T) {
 	tests := []struct {
-		name string
-		path string
-		want int
+		name, path string
+		want       int
 	}{
-		{"id that does not exist", "/loans/99", http.StatusNotFound},
-		{"id that is not a number", "/loans/abc", http.StatusBadRequest},
+		{"no such loan (path)", "/loans/missing", http.StatusNotFound},
+		{"no such loan (query)", "/loans?id=missing", http.StatusNotFound},
+		{"unknown parameter", "/loans?name=car", http.StatusBadRequest},
+		{"empty id", "/loans?id=", http.StatusBadRequest},
+		{"id given twice", "/loans?id=a&id=b", http.StatusBadRequest},
+		{"id with bad characters", "/loans?id=car!", http.StatusBadRequest},
+		{"id too long", "/loans/" + strings.Repeat("a", 65), http.StatusBadRequest},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			srv := NewServer()
-			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
-			rec := httptest.NewRecorder()
-			srv.ServeHTTP(rec, req)
+			rec := do(newTestServer(), http.MethodGet, tc.path, "")
 			if rec.Code != tc.want {
 				t.Errorf("GET %s status = %d, want %d", tc.path, rec.Code, tc.want)
+			}
+			if body := decode[map[string]string](t, rec); body["error"] == "" {
+				t.Errorf("error response has no message: %v", body)
 			}
 		})
 	}

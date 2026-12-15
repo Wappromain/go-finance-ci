@@ -1,7 +1,8 @@
-name: API tests
+name: API stack tests
 
-# Runs automatically when the API, its tests, Dockerfiles, scripts or
-# dependencies change, and manually from the Actions tab ("Run workflow").
+# Runs the Docker Compose test stack (LocalStack + API + tests) and posts the
+# test output to Slack. Runs automatically when anything the stack depends on
+# changes, and manually from Actions -> API stack tests -> Run workflow.
 on:
   push:
     paths:
@@ -9,6 +10,8 @@ on:
       - "go.mod"
       - "go.sum"
       - "Dockerfile.*"
+      - "compose*.yml"
+      - "localstack/**"
       - "scripts/**"
       - ".github/workflows/api.yml"
   pull_request:
@@ -17,9 +20,16 @@ on:
       - "go.mod"
       - "go.sum"
       - "Dockerfile.*"
+      - "compose*.yml"
+      - "localstack/**"
       - "scripts/**"
       - ".github/workflows/api.yml"
   workflow_dispatch:
+    inputs:
+      notify_slack:
+        description: Post the test output to Slack
+        type: boolean
+        default: true
 
 concurrency:
   group: api-${{ github.ref }}
@@ -29,88 +39,92 @@ permissions:
   contents: read
 
 jobs:
-  test:
-    name: Run tests in Docker
+  test-stack:
+    name: Run tests (compose.test.yml)
     runs-on: ubuntu-latest
-    outputs:
-      passed: ${{ steps.count.outputs.passed }}
-      failed: ${{ steps.count.outputs.failed }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
 
-      - name: Run tests (scripts/run_tests.sh)
-        run: |
-          set -o pipefail
-          bash scripts/run_tests.sh 2>&1 | tee test-output.txt
+      # The same script you run locally, so CI tests exactly what you test.
+      # It posts to Slack itself and exits with the tests' status.
+      - name: Run scripts/test_stack.sh
+        env:
+          SLACK_WEBHOOK_URL: ${{ (github.event_name != 'workflow_dispatch' || inputs.notify_slack) && secrets.SLACK_WEBHOOK_URL || '' }}
+          LOCALSTACK_AUTH_TOKEN: ${{ secrets.LOCALSTACK_AUTH_TOKEN }}
+          COMMIT_MSG: ${{ github.event.head_commit.message || github.event.pull_request.title }}
+        run: bash scripts/test_stack.sh
 
-      - name: Count results
-        id: count
+      - name: Write run summary
         if: always()
         run: |
+          [ -f test-output.txt ] || exit 0
           passed=$(grep -c '^--- PASS' test-output.txt || true)
           failed=$(grep -c '^--- FAIL' test-output.txt || true)
-          echo "passed=$passed" >> "$GITHUB_OUTPUT"
-          echo "failed=$failed" >> "$GITHUB_OUTPUT"
           {
             echo "### Test results"
             echo "| Passed | Failed |"
             echo "|---|---|"
             echo "| $passed | $failed |"
             echo
+            echo '```'
+            grep -E '^(ok|FAIL|\?)\s' test-output.txt || true
+            echo '```'
             echo '<details><summary>Full test output</summary>'
             echo
             echo '```'
-            grep -E '^(=== RUN|\s*--- (PASS|FAIL)|PASS|FAIL|ok)' test-output.txt || true
+            cat test-output.txt
             echo '```'
             echo '</details>'
           } >> "$GITHUB_STEP_SUMMARY"
 
-  api-image:
-    name: Build and smoke test API image
+      - name: Upload test output and stack logs
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: test-output
+          path: |
+            test-output.txt
+            stack-logs.txt
+          if-no-files-found: ignore
+          retention-days: 14
+
+  run-stack:
+    name: Start the run stack (compose.yml)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
 
-      - name: Build image
-        run: docker build -f Dockerfile.api -t loan-api .
+      - name: Start LocalStack and the API
+        env:
+          LOCALSTACK_AUTH_TOKEN: ${{ secrets.LOCALSTACK_AUTH_TOKEN }}
+        # --wait returns once both health checks pass (what run_stack.sh
+        # does, minus staying in the foreground).
+        run: docker compose -f compose.yml up --build --detach --wait
 
-      - name: Start API and check every verb
+      - name: Use every verb, then read DynamoDB and S3 directly
         run: |
-          docker run -d --rm --name loan-api -p 8080:8080 loan-api
-          for i in $(seq 1 20); do curl -s localhost:8080/loans >/dev/null && break; sleep 0.5; done
-
           check() {  # check <expected status> <curl args...>
             want=$1; shift
             got=$(curl -s -o /dev/null -w '%{http_code}' "$@")
             echo "$* -> $got (want $want)"
             [ "$got" = "$want" ]
           }
-          check 201 -X POST localhost:8080/loans -d '{"principal":25000,"rate":0.045,"months":60}'
-          check 200 localhost:8080/loans
-          check 200 localhost:8080/loans/1
-          check 200 -X PUT localhost:8080/loans/1 -d '{"principal":1200,"rate":0,"months":12}'
-          check 204 -X DELETE localhost:8080/loans/1
-          check 404 localhost:8080/loans/1
+          json=(-H 'Content-Type: application/json')
+          check 201 "${json[@]}" -X POST localhost:8080/loans -d '{"id":"smoke","principal":25000,"rate":0.045,"months":60}'
+          check 409 "${json[@]}" -X POST localhost:8080/loans -d '{"id":"smoke","principal":25000,"rate":0.045,"months":60}'
+          check 200 "localhost:8080/loans?id=smoke"
+          check 200 "${json[@]}" -X PUT localhost:8080/loans/smoke -d '{"principal":1200,"rate":0,"months":12}'
+          docker compose -f compose.yml exec -T localstack awslocal dynamodb get-item --table-name loans --key '{"id":{"S":"smoke"}}'
+          docker compose -f compose.yml exec -T localstack awslocal s3 cp s3://loans/loans/smoke.json -
+          check 204 -X DELETE localhost:8080/loans/smoke
+          check 404 localhost:8080/loans/smoke
 
-      - name: Stop API
+      - name: Show logs
+        if: failure()
+        run: docker compose -f compose.yml logs --no-color
+
+      - name: Stop the stack
         if: always()
-        run: docker stop loan-api || true
-
-  notify:
-    name: Post summary to Slack
-    needs: [test, api-image]
-    if: always()   # run even when tests fail; that's when you most want to know
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-
-      - name: Send Slack message
-        env:
-          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
-          STATUS: ${{ (contains(needs.*.result, 'failure') && 'failure') || (contains(needs.*.result, 'cancelled') && 'cancelled') || 'success' }}
-          TEST_RESULT: ${{ needs.test.result }}
-          IMAGE_RESULT: ${{ needs.api-image.result }}
-          PASSED: ${{ needs.test.outputs.passed }}
-          FAILED: ${{ needs.test.outputs.failed }}
-          COMMIT_MSG: ${{ github.event.head_commit.message }}
-        run: bash scripts/notify_slack.sh
+        run: docker compose -f compose.yml down --volumes

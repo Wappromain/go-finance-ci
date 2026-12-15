@@ -52,8 +52,8 @@ jobs:
             exit 1
           fi
 
-      - name: Vet
-        run: go vet ./...
+      - name: Vet (including the integration tests)
+        run: go vet -tags integration ./...
 
   test:
     name: Test (Go ${{ matrix.go }} on ${{ matrix.os }})

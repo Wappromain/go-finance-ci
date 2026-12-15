@@ -1,0 +1,61 @@
+# The application stack: LocalStack (a mock of AWS DynamoDB and S3) and the
+# loan API. Runs until stopped.
+#
+#   ./scripts/run_stack.sh       (or: docker compose up --build)
+#
+# API:        http://localhost:8080   (PORT=9000 to change)
+# LocalStack: http://localhost:4566   (inspect data with the aws CLI, see README)
+
+name: go-finance-ci
+
+# Settings shared by every container, so they all agree on the region,
+# table and bucket. LocalStack accepts any credentials; "test" is customary.
+x-aws-env: &aws-env
+  AWS_REGION: ${AWS_REGION:-us-east-1}
+  AWS_DEFAULT_REGION: ${AWS_REGION:-us-east-1}
+  AWS_ACCESS_KEY_ID: test
+  AWS_SECRET_ACCESS_KEY: test
+  TABLE_NAME: ${TABLE_NAME:-loans}
+  BUCKET_NAME: ${BUCKET_NAME:-loans}
+
+services:
+  localstack:
+    # 4.12 is the last LocalStack image that runs without an account. Newer
+    # tags need LOCALSTACK_AUTH_TOKEN (free for students); see README.
+    image: ${LOCALSTACK_IMAGE:-localstack/localstack:4.12}
+    environment:
+      <<: *aws-env
+      SERVICES: dynamodb,s3
+      LOCALSTACK_AUTH_TOKEN: ${LOCALSTACK_AUTH_TOKEN:-}
+    ports:
+      - "127.0.0.1:4566:4566"
+    volumes:
+      # Creates the table and bucket on startup.
+      - ./localstack/init/ready.d:/etc/localstack/init/ready.d:ro
+    healthcheck:
+      # Healthy only after the init script above has finished.
+      test: ["CMD-SHELL", "curl -fs http://localhost:4566/_localstack/init/ready | grep -Eq '\"completed\": ?true'"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+      start_period: 5s
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    environment:
+      <<: *aws-env
+      AWS_ENDPOINT_URL: http://localstack:4566
+      PORT: "8080"
+    ports:
+      - "${PORT:-8080}:8080"
+    depends_on:
+      localstack:
+        condition: service_healthy
+    healthcheck:
+      # The image has no shell or curl, so the server binary checks itself.
+      test: ["CMD", "/server", "-healthcheck"]
+      interval: 3s
+      timeout: 3s
+      retries: 20

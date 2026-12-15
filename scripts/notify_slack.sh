@@ -1,87 +1,106 @@
 #!/usr/bin/env bash
-# Posts a summary of a workflow run to Slack through an incoming webhook.
+# Posts a test report to Slack through an incoming webhook: pass/fail counts,
+# each package's result, the failing tests with their messages, and the end
+# of the output. Called by test_stack.sh after every run, locally or in CI.
 #
-# Required: SLACK_WEBHOOK_URL
-# Set by the workflow (all optional when testing by hand):
-#   STATUS        success | failure | cancelled
-#   TEST_RESULT   result of the test job
-#   IMAGE_RESULT  result of the API image job
-#   PASSED, FAILED  number of top level tests that passed / failed
-#   COMMIT_MSG    first line of the commit message
-#   plus the standard GITHUB_* variables Actions provides
+# Usage: STATUS=<exit status of the tests> ./scripts/notify_slack.sh test-output.txt
 #
-# Test from your laptop:
-#   SLACK_WEBHOOK_URL=https://hooks.slack.com/services/... ./scripts/notify_slack.sh
+# Required: SLACK_WEBHOOK_URL (if blank, the script does nothing)
+# Optional: COMMIT_MSG and the GITHUB_* variables that Actions provides
+#
+# Plain bash and curl only (no jq), so it also works in Git Bash on Windows.
 set -euo pipefail
+# In bash 5.2+, '&' in a ${var//x/y} replacement means "the match"; turn
+# that off so the escaping below works the same in every bash version.
+shopt -u patsub_replacement 2>/dev/null || true
+
+OUTPUT_FILE="${1:-test-output.txt}"
+STATUS="${STATUS:-1}"
 
 if [ -z "${SLACK_WEBHOOK_URL:-}" ]; then
-  echo "::warning::SLACK_WEBHOOK_URL is not set, skipping Slack notification"
+  echo "SLACK_WEBHOOK_URL is not set, skipping Slack"
+  exit 0
+fi
+[ -f "$OUTPUT_FILE" ] || { echo "no output file $OUTPUT_FILE"; exit 1; }
+
+# ---- what ran ----
+REPO="${GITHUB_REPOSITORY:-$(basename "$(git rev-parse --show-toplevel 2>/dev/null || pwd)")}"
+BRANCH="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME:-$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)}}"
+SHA="${GITHUB_SHA:-$(git rev-parse HEAD 2>/dev/null || echo unknown)}"
+COMMIT_MSG="${COMMIT_MSG:-$(git log -1 --pretty=%s 2>/dev/null || true)}"
+COMMIT_MSG="${COMMIT_MSG%%$'\n'*}"   # first line only
+if [ -n "${GITHUB_RUN_ID:-}" ]; then
+  RUN_URL="${GITHUB_SERVER_URL:-https://github.com}/$REPO/actions/runs/$GITHUB_RUN_ID"
+  WHERE="<$RUN_URL|GitHub Actions run #${GITHUB_RUN_NUMBER:-?}> (${GITHUB_EVENT_NAME:-?} by ${GITHUB_ACTOR:-?})"
+else
+  WHERE="local run by $(whoami 2>/dev/null || echo someone) on $(hostname 2>/dev/null || echo a computer)"
+fi
+
+# ---- what happened ----
+# go test -v marks each test "--- PASS: Name" or "--- FAIL: Name"; subtests
+# are indented. Packages end with "ok <pkg>" or "FAIL <pkg>".
+count() { grep -cE "$1" "$OUTPUT_FILE" || true; }
+PASSED=$(count '^--- PASS')
+FAILED=$(count '^--- FAIL')
+SUB_PASSED=$(count '^\s+--- PASS')
+SUB_FAILED=$(count '^\s+--- FAIL')
+PACKAGES=$(grep -E '^(ok|FAIL|\?)\s' "$OUTPUT_FILE" | sed -E 's/github\.com\/[^/]+\/go-finance-ci\///' || true)
+# Failing tests and their messages (file_test.go:NN: ...).
+FAILURES=$(grep -E '^\s*--- FAIL|_test\.go:[0-9]+:' "$OUTPUT_FILE" | grep -vE ' -> [0-9]{3} ' | head -60 || true)
+LAST_LINES=$(tail -n 25 "$OUTPUT_FILE")
+
+if [ "$STATUS" = "0" ]; then
+  ICON=":white_check_mark:"; TITLE="Tests passed"
+else
+  ICON=":x:"; TITLE="Tests failed"
+fi
+SUMMARY="$PASSED passed, $FAILED failed (subtests: $SUB_PASSED passed, $SUB_FAILED failed)"
+
+# ---- build the JSON by hand ----
+# Slack wants &, < and > escaped in text; JSON wants \, ", and control
+# characters escaped. Blocks hold at most 3000 characters, so long text is
+# cut to its last 2800.
+slack_text() {
+  local s=$1
+  s=${s//&/&amp;}; s=${s//</&lt;}; s=${s//>/&gt;}
+  printf '%s' "$s"
+}
+json_str() {
+  local s
+  s=$(printf '%s' "$1" | tr -d '\000-\010\013\014\016-\037\r')
+  s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\t'/\\t}; s=${s//$'\n'/\\n}
+  printf '"%s"' "$s"
+}
+code_block() {   # code_block <title> <text>
+  local text=$2
+  [ -n "$text" ] || text="(none)"
+  if [ "${#text}" -gt 2800 ]; then text="...${text: -2800}"; fi
+  json_str "*$1*"$'\n''```'$'\n'"$(slack_text "$text")"$'\n''```'
+}
+section() { printf '{"type":"section","text":{"type":"mrkdwn","text":%s}}' "$1"; }
+
+BLOCKS=$(section "$(json_str "$ICON *$TITLE* in $(slack_text "$REPO") on \`$(slack_text "$BRANCH")\`")")
+BLOCKS+=",$(printf '{"type":"section","fields":[{"type":"mrkdwn","text":%s},{"type":"mrkdwn","text":%s},{"type":"mrkdwn","text":%s},{"type":"mrkdwn","text":%s}]}' \
+  "$(json_str "*Result*"$'\n'"$SUMMARY")" \
+  "$(json_str "*Commit*"$'\n'"\`${SHA:0:7}\` $(slack_text "$COMMIT_MSG")")" \
+  "$(json_str "*Ran in*"$'\n'"$WHERE")" \
+  "$(json_str "*Stack*"$'\n'"LocalStack (DynamoDB + S3), API, tests via Docker Compose")")"
+BLOCKS+=",$(section "$(code_block "Packages" "$PACKAGES")")"
+if [ "$STATUS" != "0" ]; then
+  BLOCKS+=",$(section "$(code_block "Failures" "$FAILURES")")"
+fi
+BLOCKS+=",$(section "$(code_block "End of test output" "$LAST_LINES")")"
+
+PAYLOAD=$(printf '{"text":%s,"blocks":[%s]}' "$(json_str "$ICON $TITLE: $SUMMARY ($REPO@$BRANCH)")" "$BLOCKS")
+
+if [ -n "${SLACK_DRY_RUN:-}" ]; then   # print instead of posting, for checking
+  printf '%s\n' "$PAYLOAD"
   exit 0
 fi
 
-STATUS="${STATUS:-success}"
-REPO="${GITHUB_REPOSITORY:-local/go-finance-ci}"
-BRANCH="${GITHUB_REF_NAME:-$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)}"
-SHA="${GITHUB_SHA:-$(git rev-parse HEAD 2>/dev/null || echo 0000000)}"
-ACTOR="${GITHUB_ACTOR:-$(whoami)}"
-EVENT="${GITHUB_EVENT_NAME:-manual}"
-WORKFLOW="${GITHUB_WORKFLOW:-API tests}"
-SERVER="${GITHUB_SERVER_URL:-https://github.com}"
-RUN_URL="$SERVER/$REPO/actions/runs/${GITHUB_RUN_ID:-0}"
-COMMIT_URL="$SERVER/$REPO/commit/$SHA"
-COMMIT_MSG="${COMMIT_MSG:-}"
-COMMIT_MSG="${COMMIT_MSG%%$'\n'*}"   # keep only the first line
-[ -z "$COMMIT_MSG" ] && COMMIT_MSG="(no commit message: $EVENT run)"
-
-case "$STATUS" in
-  success)   ICON=":white_check_mark:"; WORD="passed" ;;
-  cancelled) ICON=":warning:";          WORD="was cancelled" ;;
-  *)         ICON=":x:";                WORD="failed" ;;
-esac
-
-label() {   # turns a job result into an emoji + word
-  case "$1" in
-    success) echo ":white_check_mark: success" ;;
-    failure) echo ":x: failure" ;;
-    cancelled) echo ":warning: cancelled" ;;
-    skipped) echo ":fast_forward: skipped" ;;
-    *) echo "${1:-n/a}" ;;
-  esac
-}
-
-# jq builds the JSON so quotes or symbols in commit messages can't break it.
-PAYLOAD=$(jq -n \
-  --arg text "$ICON $WORKFLOW $WORD on $REPO@$BRANCH" \
-  --arg header "$ICON $WORKFLOW $WORD" \
-  --arg repo "$REPO" --arg branch "$BRANCH" \
-  --arg sha "${SHA:0:7}" --arg commit_url "$COMMIT_URL" --arg msg "$COMMIT_MSG" \
-  --arg actor "$ACTOR" --arg event "$EVENT" \
-  --arg tests "$(label "${TEST_RESULT:-}")  (${PASSED:-?} passed, ${FAILED:-?} failed)" \
-  --arg image "$(label "${IMAGE_RESULT:-}")" \
-  --arg run_url "$RUN_URL" \
-  'def esc: gsub("&"; "&amp;") | gsub("<"; "&lt;") | gsub(">"; "&gt;");
-  {
-    text: $text,
-    blocks: [
-      { type: "header", text: { type: "plain_text", text: $header } },
-      { type: "section", fields: [
-          { type: "mrkdwn", text: "*Repository*\n\($repo)" },
-          { type: "mrkdwn", text: "*Branch*\n\($branch)" },
-          { type: "mrkdwn", text: "*Commit*\n<\($commit_url)|\($sha)> \($msg | esc)" },
-          { type: "mrkdwn", text: "*Triggered by*\n\($actor) (\($event))" },
-          { type: "mrkdwn", text: "*Tests (Docker)*\n\($tests)" },
-          { type: "mrkdwn", text: "*API image*\n\($image)" }
-      ]},
-      { type: "actions", elements: [
-          { type: "button", text: { type: "plain_text", text: "View workflow run" }, url: $run_url }
-      ]}
-    ]
-  }')
-
-echo "==> Posting to Slack"
+echo "==> Posting test report to Slack"
 curl --fail --silent --show-error -X POST \
   -H 'Content-Type: application/json' \
-  --data "$PAYLOAD" \
-  "$SLACK_WEBHOOK_URL"
-echo
-echo "==> Slack notification sent"
+  --data-binary "$PAYLOAD" \
+  "$SLACK_WEBHOOK_URL" >/dev/null
+echo "==> Slack report sent"

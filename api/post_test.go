@@ -1,8 +1,6 @@
 package api
 
 import (
-	"encoding/json"
-	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,54 +8,72 @@ import (
 )
 
 func TestCreateLoanReturns201(t *testing.T) {
-	srv := NewServer()
-	// The request body: a JSON loan, wrapped so it can be read like a file
-	body := strings.NewReader(`{"principal": 25000, "rate": 0.045, "months": 60}`)
-	req := httptest.NewRequest(http.MethodPost, "/loans", body)
-	rec := httptest.NewRecorder()
-
-	srv.ServeHTTP(rec, req)
-
-	// 1. Check the status code
+	srv := newTestServer()
+	rec := do(srv, http.MethodPost, "/loans", carLoan)
 	if rec.Code != http.StatusCreated {
-		t.Fatalf("POST /loans status = %d, want %d", rec.Code, http.StatusCreated)
+		t.Fatalf("status = %d, want 201 (%s)", rec.Code, rec.Body)
 	}
-
-	// 2. Turn the JSON response back into a Go value so we can check it
-	var got Loan
-	if err := json.NewDecoder(rec.Body).Decode(&got); err != nil {
-		t.Fatalf("response is not valid JSON: %v", err)
+	if loc := rec.Header().Get("Location"); loc != "/loans/car" {
+		t.Errorf("Location = %q, want /loans/car", loc)
 	}
-	if got.ID != 1 {
-		t.Errorf("ID = %d, want 1", got.ID)
-	}
-	if math.Abs(got.MonthlyPayment-466.08) > 0.01 {
-		t.Errorf("MonthlyPayment = %.2f, want 466.08", got.MonthlyPayment)
+	got := decode[Loan](t, rec)
+	want := Loan{ID: "car", Principal: 25000, Rate: 0.045, Months: 60, MonthlyPayment: 466.08}
+	if got != want {
+		t.Errorf("got %+v, want %+v", got, want)
 	}
 }
 
-func TestCreateLoanRejectsBadInput(t *testing.T) {
-	tests := []struct {
-		name string
-		body string
-	}{
-		{"not json", `hello`},
-		{"zero principal", `{"principal": 0, "rate": 0.05, "months": 12}`},
-		{"negative rate", `{"principal": 1000, "rate": -0.05, "months": 12}`},
-		{"zero months", `{"principal": 1000, "rate": 0.05, "months": 0}`},
+func TestCreateDuplicateReturns409(t *testing.T) {
+	srv := newTestServer()
+	mustCreate(t, srv, carLoan)
+	if rec := do(srv, http.MethodPost, "/loans", carLoan); rec.Code != http.StatusConflict {
+		t.Fatalf("duplicate POST status = %d, want 409", rec.Code)
 	}
+}
 
+func TestCreateBadInput(t *testing.T) {
+	tests := []struct{ name, body string }{
+		{"empty body", ""},
+		{"not JSON", "principal=100"},
+		{"missing id", `{"principal": 100, "rate": 0, "months": 12}`},
+		{"bad id", `{"id": "a b", "principal": 100, "rate": 0, "months": 12}`},
+		{"unknown field", `{"id": "a", "princpal": 100, "rate": 0, "months": 12}`},
+		{"two objects", `{"id": "a", "principal": 100, "rate": 0, "months": 12} {}`},
+		{"zero principal", `{"id": "a", "principal": 0, "rate": 0.05, "months": 12}`},
+		{"negative rate", `{"id": "a", "principal": 100, "rate": -0.01, "months": 12}`},
+		{"zero months", `{"id": "a", "principal": 100, "rate": 0.05, "months": 0}`},
+	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			srv := NewServer()
 			req := httptest.NewRequest(http.MethodPost, "/loans", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
 			rec := httptest.NewRecorder()
-
-			srv.ServeHTTP(rec, req)
-
+			newTestServer().ServeHTTP(rec, req)
 			if rec.Code != http.StatusBadRequest {
-				t.Errorf("status = %d, want %d", rec.Code, http.StatusBadRequest)
+				t.Errorf("status = %d, want 400 (%s)", rec.Code, rec.Body)
 			}
 		})
+	}
+}
+
+func TestCreateRequiresJSONContentType(t *testing.T) {
+	for _, ct := range []string{"", "text/plain", "application/x-www-form-urlencoded"} {
+		req := httptest.NewRequest(http.MethodPost, "/loans", strings.NewReader(carLoan))
+		if ct != "" {
+			req.Header.Set("Content-Type", ct)
+		}
+		rec := httptest.NewRecorder()
+		newTestServer().ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnsupportedMediaType {
+			t.Errorf("Content-Type %q: status = %d, want 415", ct, rec.Code)
+		}
+	}
+	// A charset parameter is still JSON.
+	req := httptest.NewRequest(http.MethodPost, "/loans", strings.NewReader(carLoan))
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	rec := httptest.NewRecorder()
+	newTestServer().ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Errorf("application/json; charset=utf-8: status = %d, want 201", rec.Code)
 	}
 }

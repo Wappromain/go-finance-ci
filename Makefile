@@ -25,3 +25,14 @@ run: build
 
 clean:
 	rm -rf bin coverage.out
+
+.PHONY: stack test-stack test-integration
+
+stack:
+	./scripts/run_stack.sh
+
+test-stack:
+	./scripts/test_stack.sh
+
+test-integration:
+	go test -tags integration -count=1 -v ./integration/

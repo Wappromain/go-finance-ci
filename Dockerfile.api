@@ -1,13 +1,13 @@
-# Runs the loan REST API until manually stopped.
-#   docker build -f Dockerfile.api -t loan-api .
-#   docker run --rm -p 8080:8080 loan-api
+# Builds the loan REST API. It saves loans to DynamoDB and S3, so run it
+# with the rest of the stack:
+#   ./scripts/run_stack.sh
 
 # ---- Stage 1: compile ----
 FROM golang:1.24 AS build
 WORKDIR /src
 
 # Copy dependency files first so Docker can cache the download step.
-COPY go.mod go.sum* ./
+COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
