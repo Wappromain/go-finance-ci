@@ -1,0 +1,63 @@
+# The test stack: LocalStack, the API, and a container that runs every test
+# against them, then exits. Its exit status is the tests' exit status.
+#
+#   ./scripts/test_stack.sh
+#   (or: docker compose -f compose.test.yml up --build --exit-code-from tests)
+#
+# It has its own project name and publishes no ports, so it can run while
+# the application stack (compose.yml) is also running.
+
+name: go-finance-ci-test
+
+x-aws-env: &aws-env
+  AWS_REGION: ${AWS_REGION:-us-east-1}
+  AWS_DEFAULT_REGION: ${AWS_REGION:-us-east-1}
+  AWS_ACCESS_KEY_ID: test
+  AWS_SECRET_ACCESS_KEY: test
+  TABLE_NAME: ${TABLE_NAME:-loans}
+  BUCKET_NAME: ${BUCKET_NAME:-loans}
+
+services:
+  localstack:
+    image: ${LOCALSTACK_IMAGE:-localstack/localstack:4.12}
+    environment:
+      <<: *aws-env
+      SERVICES: dynamodb,s3
+      LOCALSTACK_AUTH_TOKEN: ${LOCALSTACK_AUTH_TOKEN:-}
+    volumes:
+      - ./localstack/init/ready.d:/etc/localstack/init/ready.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:4566/_localstack/init/ready | grep -Eq '\"completed\": ?true'"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+      start_period: 5s
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    environment:
+      <<: *aws-env
+      AWS_ENDPOINT_URL: http://localstack:4566
+      PORT: "8080"
+    depends_on:
+      localstack:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/server", "-healthcheck"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  tests:
+    build:
+      context: .
+      dockerfile: Dockerfile.test
+    environment:
+      <<: *aws-env
+      API_URL: http://api:8080                 # test the real API container
+      AWS_ENDPOINT_URL: http://localstack:4566 # and read DynamoDB/S3 directly
+    depends_on:
+      api:
+        condition: service_healthy

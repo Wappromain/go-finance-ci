@@ -3,3 +3,8 @@
 bin
 coverage.out
 *.md
+.env
+test-output.txt
+stack-logs.txt
+localstack
+compose*.yml

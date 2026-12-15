@@ -6,3 +6,7 @@ coverage.out
 .DS_Store
 .idea/
 .vscode/
+# local secrets (Slack webhook, LocalStack token) and test run output
+.env
+test-output.txt
+stack-logs.txt
